@@ -1,0 +1,6 @@
+{
+  "name": "Velocity Neon 3D",
+  "description": "High-speed anti-gravity futuristic 3D hovercar racing game with neon cityscapes, turbo boosts, weapons, AI opponents, synth music, and global leaderboards.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
