@@ -8,6 +8,9 @@ class SoundEngine {
   private engineOsc2: OscillatorNode | null = null;
   private engineSubOsc: OscillatorNode | null = null;
   private engineTurbineOsc: OscillatorNode | null = null;
+  private engineNoiseNode: AudioBufferSourceNode | null = null;
+  private engineNoiseFilter: BiquadFilterNode | null = null;
+  private engineNoiseGain: GainNode | null = null;
   private engineGain: GainNode | null = null;
   private engineFilter: BiquadFilterNode | null = null;
   
@@ -59,7 +62,7 @@ class SoundEngine {
       this.dryGain.connect(this.ctx.destination);
       this.reverbGain.connect(this.ctx.destination);
 
-      // Create engine noise setup
+      // Create airplane jet engine audio setup
       this.engineOsc1 = this.ctx.createOscillator();
       this.engineOsc2 = this.ctx.createOscillator();
       this.engineSubOsc = this.ctx.createOscillator();
@@ -69,20 +72,53 @@ class SoundEngine {
       this.engineFilter = this.ctx.createBiquadFilter();
 
       this.engineOsc1.type = "sawtooth";
-      this.engineOsc2.type = "square";
-      this.engineSubOsc.type = "triangle";
+      this.engineOsc2.type = "triangle";
+      this.engineSubOsc.type = "sine";
       this.engineTurbineOsc.type = "sine";
 
-      this.engineOsc1.frequency.value = 55; // Idle frequency
-      this.engineOsc2.frequency.value = 82;
-      this.engineSubOsc.frequency.value = 35;
-      this.engineTurbineOsc.frequency.value = 600;
+      this.engineOsc1.frequency.value = 42; // Low airplane prop/rotor idle
+      this.engineOsc2.frequency.value = 69;
+      this.engineSubOsc.frequency.value = 28;
+      this.engineTurbineOsc.frequency.value = 160;
 
       this.engineFilter.type = "lowpass";
-      this.engineFilter.frequency.value = 400;
-      this.engineFilter.Q.value = 2.0;
+      this.engineFilter.frequency.value = 220;
+      this.engineFilter.Q.value = 0.9;
 
       this.engineGain.gain.value = 0.0; // Start muted
+
+      // Jet Airflow Noise Buffer (2 seconds continuous loop of filtered pink noise)
+      const noiseBufferSize = this.ctx.sampleRate * 2.0;
+      const noiseBuffer = this.ctx.createBuffer(1, noiseBufferSize, this.ctx.sampleRate);
+      const output = noiseBuffer.getChannelData(0);
+      let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0;
+      for (let i = 0; i < noiseBufferSize; i++) {
+        const white = Math.random() * 2 - 1;
+        b0 = 0.99886 * b0 + white * 0.0555179;
+        b1 = 0.99332 * b1 + white * 0.0750759;
+        b2 = 0.96900 * b2 + white * 0.1538520;
+        b3 = 0.86650 * b3 + white * 0.3104856;
+        b4 = 0.55000 * b4 + white * 0.5329522;
+        b5 = -0.7616 * b5 - white * 0.0168980;
+        output[i] = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + white * 0.5362) * 0.11;
+        b6 = white * 0.115926;
+      }
+
+      this.engineNoiseNode = this.ctx.createBufferSource();
+      this.engineNoiseNode.buffer = noiseBuffer;
+      this.engineNoiseNode.loop = true;
+
+      this.engineNoiseFilter = this.ctx.createBiquadFilter();
+      this.engineNoiseFilter.type = "lowpass";
+      this.engineNoiseFilter.frequency.value = 250;
+      this.engineNoiseFilter.Q.value = 1.0;
+
+      this.engineNoiseGain = this.ctx.createGain();
+      this.engineNoiseGain.gain.value = 0.12;
+
+      this.engineNoiseNode.connect(this.engineNoiseFilter);
+      this.engineNoiseFilter.connect(this.engineNoiseGain);
+      this.engineNoiseGain.connect(this.engineFilter);
 
       this.engineOsc1.connect(this.engineFilter);
       this.engineOsc2.connect(this.engineFilter);
@@ -96,6 +132,7 @@ class SoundEngine {
       this.engineOsc2.start();
       this.engineSubOsc.start();
       this.engineTurbineOsc.start();
+      this.engineNoiseNode.start();
 
       this.initialized = true;
     } catch (e) {
@@ -112,23 +149,26 @@ class SoundEngine {
   public updateEngineSound(speedRatio: number, throttleRatio: number = 1.0, isBoosting: boolean = false) {
     if (!this.ctx || !this.engineOsc1 || !this.engineOsc2 || !this.engineGain || !this.engineFilter) return;
 
-    // Pitch modulation logic:
     // Effective RPM factor combines vehicle speed telemetry + throttle load input
-    // Acceleration (throttle > 0) creates rapid pitch rise representing engine torque
-    // Coasting (throttle = 0) causes pitch to settle closer to raw momentum speed
     const effectiveRPM = Math.max(0, Math.min(1.6, speedRatio * 0.65 + throttleRatio * 0.35 + (isBoosting ? 0.45 : 0)));
 
-    // Pitch modulation frequencies
-    const baseFreq = 55 + effectiveRPM * 400; // 55Hz to 535Hz
-    const harmonicFreq = baseFreq * 1.508; // Detuned musical fifth interval
-    const subFreq = 35 + effectiveRPM * 90; // Deep anti-gravity rumble
-    const turbineFreq = 500 + effectiveRPM * 3500; // High frequency jet turbine whine
+    // Low-pitched Airplane / Jet Engine Frequencies
+    // Idle 42Hz base pitch up to 135Hz (deep aircraft pitch range)
+    const baseFreq = 42 + effectiveRPM * 93;
+    const harmonicFreq = baseFreq * 1.65; // Low dual-rotor / prop harmonic (69Hz to 222Hz)
+    const subFreq = 28 + effectiveRPM * 45; // Deep airframe sub-bass rumble (28Hz to 73Hz)
+    const turbineFreq = 160 + effectiveRPM * 420; // Smooth jet turbine spool hum (160Hz to 580Hz)
 
-    const filterFreq = 350 + effectiveRPM * 4200 + (isBoosting ? 2500 : 0);
-    const filterQ = 1.5 + Math.abs(throttleRatio) * 2.5 + (isBoosting ? 3.5 : 0);
+    // Warm, lowpass airplane engine acoustic filter (capped at ~800Hz - 1100Hz)
+    const filterFreq = 220 + effectiveRPM * 600 + (isBoosting ? 250 : 0);
+    const filterQ = 0.8 + Math.abs(throttleRatio) * 0.6 + (isBoosting ? 0.8 : 0);
+
+    // Jet airflow thrust filter & volume
+    const noiseFilterFreq = 150 + effectiveRPM * 550 + (isBoosting ? 300 : 0);
+    const noiseGainVol = 0.08 + effectiveRPM * 0.22 + (isBoosting ? 0.15 : 0);
 
     const now = this.ctx.currentTime;
-    const timeConst = 0.035; // Responsive smooth pitch transition
+    const timeConst = 0.04;
 
     this.engineOsc1.frequency.setTargetAtTime(baseFreq, now, timeConst);
     this.engineOsc2.frequency.setTargetAtTime(harmonicFreq, now, timeConst);
@@ -138,8 +178,15 @@ class SoundEngine {
     this.engineFilter.frequency.setTargetAtTime(filterFreq, now, timeConst);
     this.engineFilter.Q.setTargetAtTime(filterQ, now, timeConst);
 
+    if (this.engineNoiseFilter) {
+      this.engineNoiseFilter.frequency.setTargetAtTime(noiseFilterFreq, now, timeConst);
+    }
+    if (this.engineNoiseGain) {
+      this.engineNoiseGain.gain.setTargetAtTime(noiseGainVol, now, timeConst);
+    }
+
     // Target volume dynamics based on speed & throttle telemetry
-    const targetVol = 0.08 + speedRatio * 0.16 + Math.abs(throttleRatio) * 0.08 + (isBoosting ? 0.14 : 0);
+    const targetVol = 0.15 + speedRatio * 0.22 + Math.abs(throttleRatio) * 0.10 + (isBoosting ? 0.18 : 0);
     this.engineGain.gain.setTargetAtTime(targetVol, now, timeConst);
   }
 
@@ -390,70 +437,145 @@ class SoundEngine {
   public startSynthMusic() {
     if (this.musicPlaying || !this.ctx || !this.musicGain) return;
     this.musicPlaying = true;
-
-    const bassNotes = [110, 110, 130.81, 146.83, 110, 110, 164.81, 146.83]; // A2, C3, D3...
+    
+    // Cyberpunk Synthwave scale
+    const bassNotes = [55, 55, 55, 65.41, 73.42, 73.42, 65.41, 82.41]; // A1, C2, D2, E2
+    const leadNotes = [220, 261.63, 293.66, 329.63, 440, 523.25];
+    
     let step = 0;
+    
+    // Create an ambient pad drone
+    const padOsc = this.ctx.createOscillator();
+    const padOsc2 = this.ctx.createOscillator();
+    const padGain = this.ctx.createGain();
+    const padFilter = this.ctx.createBiquadFilter();
+    padOsc.type = "sawtooth";
+    padOsc2.type = "square";
+    padOsc.frequency.value = 55; // A1
+    padOsc2.frequency.value = 110.01; // A2 slight detune
+    
+    padFilter.type = "lowpass";
+    padFilter.frequency.value = 400;
+    
+    padGain.gain.value = 0.05;
+    
+    padOsc.connect(padFilter);
+    padOsc2.connect(padFilter);
+    padFilter.connect(padGain);
+    padGain.connect(this.musicGain);
+    padOsc.start();
+    padOsc2.start();
+    
+    // Store them so we can stop them
+    (this as any).padOsc = padOsc;
+    (this as any).padOsc2 = padOsc2;
+    (this as any).padGain = padGain;
 
     this.musicLoopInterval = window.setInterval(() => {
       if (!this.ctx || !this.musicGain || !this.musicPlaying) return;
       const now = this.ctx.currentTime;
-
+      
+      // Update pad filter based on intensity
+      padFilter.frequency.setTargetAtTime(400 + this.currentMusicIntensity * 1200, now, 0.5);
+      
       // Bass synth pulse
       const osc = this.ctx.createOscillator();
+      const osc2 = this.ctx.createOscillator();
       const filter = this.ctx.createBiquadFilter();
       const gain = this.ctx.createGain();
-
       const freq = bassNotes[step % bassNotes.length];
       
-      // Intensity modulates synth timbre and pitch drop
-      osc.type = this.currentMusicIntensity > 0.8 ? "square" : "sawtooth";
-      osc.frequency.setValueAtTime(freq * (0.8 + 0.2 * this.currentMusicIntensity), now);
-
+      osc.type = "sawtooth";
+      osc2.type = "square";
+      osc.frequency.setValueAtTime(freq, now);
+      osc2.frequency.setValueAtTime(freq * 1.01, now); // Detune for fatness
+      
       filter.type = "lowpass";
-      const filterBase = 200 + this.currentMusicIntensity * 1200;
+      const filterBase = 300 + this.currentMusicIntensity * 1500;
       filter.frequency.setValueAtTime(filterBase + Math.sin(step) * 200, now);
-      filter.Q.setValueAtTime(4 + this.currentMusicIntensity * 4, now);
-
-      gain.gain.setValueAtTime(0.2 + this.currentMusicIntensity * 0.1, now);
-      gain.gain.exponentialRampToValueAtTime(0.01, now + 0.18);
-
+      filter.frequency.exponentialRampToValueAtTime(100, now + 0.15);
+      filter.Q.setValueAtTime(3 + this.currentMusicIntensity * 5, now);
+      
+      gain.gain.setValueAtTime(0.15 + this.currentMusicIntensity * 0.1, now);
+      gain.gain.exponentialRampToValueAtTime(0.01, now + 0.15);
+      
       osc.connect(filter);
+      osc2.connect(filter);
       filter.connect(gain);
       gain.connect(this.musicGain);
-
       osc.start(now);
-      osc.stop(now + 0.2);
+      osc2.start(now);
+      osc.stop(now + 0.18);
+      osc2.stop(now + 0.18);
+      
+      // Lead Arp (only plays when moving fast)
+      if (this.currentMusicIntensity > 0.4 && step % 2 === 0) {
+        const lOsc = this.ctx.createOscillator();
+        const lGain = this.ctx.createGain();
+        const lFilter = this.ctx.createBiquadFilter();
+        
+        lOsc.type = "square";
+        const lFreq = leadNotes[Math.floor(step / 2) % leadNotes.length] * (step % 8 === 0 ? 2 : 1);
+        lOsc.frequency.setValueAtTime(lFreq, now);
+        
+        lFilter.type = "bandpass";
+        lFilter.frequency.setValueAtTime(1500 + this.currentMusicIntensity * 2000, now);
+        lFilter.Q.setValueAtTime(2, now);
+        
+        lGain.gain.setValueAtTime(0.05 + this.currentMusicIntensity * 0.05, now);
+        lGain.gain.exponentialRampToValueAtTime(0.01, now + 0.15);
+        
+        lOsc.connect(lFilter);
+        lFilter.connect(lGain);
+        lGain.connect(this.musicGain);
+        
+        lOsc.start(now);
+        lOsc.stop(now + 0.15);
+      }
 
-      // Percussion based on intensity
-      const playSnare = step % 2 === 1;
-      const playHihat = this.currentMusicIntensity > 0.5 && step % 2 === 0;
+      // Percussion
+      const isKick = step % 4 === 0 || step % 4 === 3;
+      const playSnare = step % 4 === 2;
+      const playHihat = step % 1 === 0; // 16th notes
+      
+      if (isKick) {
+        const kOsc = this.ctx.createOscillator();
+        const kGain = this.ctx.createGain();
+        kOsc.type = "sine";
+        kOsc.frequency.setValueAtTime(150, now);
+        kOsc.frequency.exponentialRampToValueAtTime(40, now + 0.1);
+        kGain.gain.setValueAtTime(0.3, now);
+        kGain.gain.exponentialRampToValueAtTime(0.01, now + 0.2);
+        kOsc.connect(kGain);
+        kGain.connect(this.musicGain);
+        kOsc.start(now);
+        kOsc.stop(now + 0.2);
+      }
 
       if (playSnare || playHihat) {
-        const noiseBuffer = this.ctx.createBuffer(1, this.ctx.sampleRate * 0.05, this.ctx.sampleRate);
+        const noiseBuffer = this.ctx.createBuffer(1, this.ctx.sampleRate * (playSnare ? 0.2 : 0.05), this.ctx.sampleRate);
         const data = noiseBuffer.getChannelData(0);
         for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
-
         const noiseSrc = this.ctx.createBufferSource();
         noiseSrc.buffer = noiseBuffer;
         
         const noiseFilter = this.ctx.createBiquadFilter();
         noiseFilter.type = playSnare ? "bandpass" : "highpass";
-        noiseFilter.frequency.setValueAtTime(playSnare ? 2500 : 8000, now);
-
+        noiseFilter.frequency.setValueAtTime(playSnare ? 2500 : 7000, now);
+        if (playSnare) noiseFilter.Q.setValueAtTime(1.5, now);
+        
         const noiseGain = this.ctx.createGain();
-        const vol = playSnare ? 0.08 : 0.04 * this.currentMusicIntensity;
+        const vol = playSnare ? 0.15 : (step % 2 === 0 ? 0.06 : 0.03); // Accent on 8ths
         noiseGain.gain.setValueAtTime(vol, now);
-        noiseGain.gain.exponentialRampToValueAtTime(0.001, now + 0.05);
-
+        noiseGain.gain.exponentialRampToValueAtTime(0.001, now + (playSnare ? 0.2 : 0.05));
+        
         noiseSrc.connect(noiseFilter);
         noiseFilter.connect(noiseGain);
         noiseGain.connect(this.musicGain);
-
         noiseSrc.start(now);
       }
-
       step++;
-    }, 150); // Fast 100 BPM electro synth pace
+    }, 130); // ~115 BPM
   }
 
   public stopSynthMusic() {
@@ -461,6 +583,15 @@ class SoundEngine {
     if (this.musicLoopInterval !== null) {
       clearInterval(this.musicLoopInterval);
       this.musicLoopInterval = null;
+    }
+    const anyThis = this as any;
+    if (anyThis.padOsc) {
+      anyThis.padOsc.stop();
+      anyThis.padOsc.disconnect();
+    }
+    if (anyThis.padOsc2) {
+      anyThis.padOsc2.stop();
+      anyThis.padOsc2.disconnect();
     }
   }
 

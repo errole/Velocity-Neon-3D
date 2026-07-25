@@ -84,6 +84,7 @@ export class GameEngine {
   private dirLightRef!: THREE.DirectionalLight;
   private rainParticleSystem!: THREE.Points;
   private solarParticleSystem!: THREE.Points;
+  private emberParticleSystem!: THREE.Points;
 
   // Track Hazards
   private empPylons: {
@@ -98,6 +99,30 @@ export class GameEngine {
     progress: number;
     lateralOffset: number;
     mesh: THREE.Mesh;
+  }[] = [];
+  private movingNeonObstacles: {
+    progress: number;
+    baseOffset: number;
+    amplitude: number;
+    speed: number;
+    phase: number;
+    group: THREE.Group;
+    mesh: THREE.Mesh;
+    light?: THREE.PointLight;
+    currentOffset: number;
+    lastHitTimer: number;
+  }[] = [];
+  private energyBarriers: {
+    progress: number;
+    archGroup: THREE.Group;
+    laserWallMesh: THREE.Mesh;
+    laserMat: THREE.MeshStandardMaterial;
+    warningLights: THREE.Mesh[];
+    active: boolean;
+    timer: number;
+    cycleDuration: number;
+    activeDuration: number;
+    lastHitTimer: number;
   }[] = [];
   private empDisruptedTimer = 0;
   private slickTractionTimer = 0;
@@ -938,6 +963,7 @@ export class GameEngine {
     }
 
     const splitCurve = new THREE.CatmullRomCurve3(splitPoints, false, "catmullrom", 0.3);
+    const splitFrames = splitCurve.computeFrenetFrames(120, false);
     const samples = 120;
     const geo = new THREE.BufferGeometry();
     const pos: number[] = [];
@@ -955,10 +981,11 @@ export class GameEngine {
     for (let i = 0; i <= samples; i++) {
       const t = i / samples;
       const pt = splitCurve.getPointAt(t);
-      const tangent = splitCurve.getTangentAt(t).normalize();
-      const up = new THREE.Vector3(0, 1, 0);
-      const side = new THREE.Vector3().crossVectors(tangent, up).normalize();
-      const normal = new THREE.Vector3().crossVectors(side, tangent).normalize();
+      
+      const frameIdx = Math.min(i, splitFrames.tangents.length - 1);
+      const tangent = splitFrames.tangents[frameIdx];
+      const normal = splitFrames.normals[frameIdx];
+      const side = splitFrames.binormals[frameIdx];
 
       const halfW = (this.trackWidth * 0.75) / 2;
       const leftPt = pt.clone().add(side.clone().multiplyScalar(-halfW));
@@ -1345,6 +1372,8 @@ export class GameEngine {
   private buildTrackHazards(neonHex: string) {
     this.empPylons = [];
     this.oilSlicks = [];
+    this.movingNeonObstacles = [];
+    this.energyBarriers = [];
 
     // --- A. EMP PYLONS (3 positions straddling track) ---
     const empProgs = [0.18, 0.48, 0.78];
@@ -1453,6 +1482,154 @@ export class GameEngine {
         mesh: slickMesh,
       });
     }
+
+    // --- C. DYNAMIC MOVING NEON OBSTACLES (6 positions sweeping laterally across track) ---
+    const obstacleConfigs = [
+      { progress: 0.08, amplitude: 7.5, speed: 1.8, phase: 0 },
+      { progress: 0.22, amplitude: 8.0, speed: 2.2, phase: Math.PI * 0.5 },
+      { progress: 0.38, amplitude: 6.5, speed: 1.5, phase: Math.PI * 0.25 },
+      { progress: 0.54, amplitude: 8.5, speed: 2.5, phase: Math.PI * 0.75 },
+      { progress: 0.68, amplitude: 7.0, speed: 2.0, phase: Math.PI * 1.2 },
+      { progress: 0.84, amplitude: 8.0, speed: 1.6, phase: Math.PI * 1.5 },
+    ];
+
+    const obstacleMat = new THREE.MeshStandardMaterial({
+      color: 0xff0055,
+      emissive: 0xff0055,
+      emissiveIntensity: 2.8,
+      metalness: 0.8,
+      roughness: 0.2,
+    });
+
+    const obstacleCoreMat = new THREE.MeshStandardMaterial({
+      color: 0x00f0ff,
+      emissive: 0x00f0ff,
+      emissiveIntensity: 3.2,
+      wireframe: true,
+    });
+
+    for (const config of obstacleConfigs) {
+      const obstacleGroup = new THREE.Group();
+
+      // Main glowing neon block
+      const boxGeo = new THREE.BoxGeometry(4.2, 3.2, 2.8);
+      const boxMesh = new THREE.Mesh(boxGeo, obstacleMat);
+
+      // Wireframe aura outline
+      const auraGeo = new THREE.BoxGeometry(4.6, 3.6, 3.2);
+      const auraMesh = new THREE.Mesh(auraGeo, obstacleCoreMat);
+
+      // Flashing Warning Beacons on Top
+      const beaconGeo = new THREE.CylinderGeometry(0.3, 0.4, 1.2, 8);
+      const beaconMat = new THREE.MeshStandardMaterial({
+        color: 0xffa500,
+        emissive: 0xff8c00,
+        emissiveIntensity: 3.0,
+      });
+      const leftBeacon = new THREE.Mesh(beaconGeo, beaconMat);
+      leftBeacon.position.set(-1.4, 2.0, 0);
+
+      const rightBeacon = new THREE.Mesh(beaconGeo, beaconMat);
+      rightBeacon.position.set(1.4, 2.0, 0);
+
+      const pointLight = new THREE.PointLight(0xff0055, 2.5, 18);
+      pointLight.position.set(0, 1.0, 0);
+
+      obstacleGroup.add(boxMesh, auraMesh, leftBeacon, rightBeacon, pointLight);
+
+      this.scene.add(obstacleGroup);
+
+      this.movingNeonObstacles.push({
+        progress: config.progress,
+        baseOffset: 0,
+        amplitude: config.amplitude,
+        speed: config.speed,
+        phase: config.phase,
+        group: obstacleGroup,
+        mesh: boxMesh,
+        light: pointLight,
+        currentOffset: 0,
+        lastHitTimer: 0,
+      });
+    }
+
+    // --- D. PULSING LASER ENERGY BARRIERS (3 overhead arches with toggling plasma gates) ---
+    const barrierProgs = [0.32, 0.62, 0.92];
+
+    const archMat = new THREE.MeshStandardMaterial({
+      color: 0x0f172a,
+      metalness: 0.95,
+      roughness: 0.1,
+    });
+
+    for (let bIdx = 0; bIdx < barrierProgs.length; bIdx++) {
+      const p = barrierProgs[bIdx];
+      const pt = this.trackCurve.getPointAt(p);
+      const { tangent, side } = this.getTrackFrame(p);
+
+      const archGroup = new THREE.Group();
+
+      // Support Columns
+      const colGeo = new THREE.BoxGeometry(2.0, 14, 2.4);
+      const leftCol = new THREE.Mesh(colGeo, archMat);
+      leftCol.position.copy(side.clone().multiplyScalar(-this.trackWidth * 0.75)).add(new THREE.Vector3(0, 7, 0));
+
+      const rightCol = new THREE.Mesh(colGeo, archMat);
+      rightCol.position.copy(side.clone().multiplyScalar(this.trackWidth * 0.75)).add(new THREE.Vector3(0, 7, 0));
+
+      // Overhead Beam
+      const beamGeo = new THREE.BoxGeometry(this.trackWidth * 1.55, 2.2, 2.4);
+      const beamMesh = new THREE.Mesh(beamGeo, archMat);
+      beamMesh.position.set(0, 13.5, 0);
+
+      // Warning Strobe Lights on Arch
+      const strobeMat = new THREE.MeshStandardMaterial({
+        color: 0xff0000,
+        emissive: 0xff0000,
+        emissiveIntensity: 3.5,
+      });
+      const warningLights: THREE.Mesh[] = [];
+      for (let s = -2; s <= 2; s++) {
+        const strobeGeo = new THREE.SphereGeometry(0.6, 12, 12);
+        const strobeMesh = new THREE.Mesh(strobeGeo, strobeMat);
+        strobeMesh.position.set(s * (this.trackWidth * 0.28), 12.2, 0);
+        archGroup.add(strobeMesh);
+        warningLights.push(strobeMesh);
+      }
+
+      // Translucent Laser Energy Curtain
+      const laserMat = new THREE.MeshStandardMaterial({
+        color: 0xff0055,
+        emissive: 0xff0055,
+        emissiveIntensity: 4.0,
+        transparent: true,
+        opacity: 0.85,
+        side: THREE.DoubleSide,
+      });
+
+      const laserGeo = new THREE.PlaneGeometry(this.trackWidth * 1.4, 11);
+      const laserWallMesh = new THREE.Mesh(laserGeo, laserMat);
+      laserWallMesh.position.set(0, 6.2, 0);
+
+      archGroup.add(leftCol, rightCol, beamMesh, laserWallMesh);
+      archGroup.position.copy(pt);
+      archGroup.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), tangent);
+
+      this.scene.add(archGroup);
+
+      this.energyBarriers.push({
+        progress: p,
+        archGroup,
+        laserWallMesh,
+        laserMat,
+        warningLights,
+        active: true,
+        timer: bIdx * 1.2,
+        cycleDuration: 4.0,
+        activeDuration: 2.5,
+        lastHitTimer: 0,
+      });
+    }
   }
 
   private updateHazards(delta: number) {
@@ -1526,6 +1703,124 @@ export class GameEngine {
         ) {
           ai.lateralOffset += Math.random() > 0.5 ? 8 : -8;
           ai.speed *= 0.85;
+        }
+      }
+    }
+
+    // 3. Dynamic Moving Neon Obstacles
+    for (const obs of this.movingNeonObstacles) {
+      if (obs.lastHitTimer > 0) {
+        obs.lastHitTimer -= delta;
+      }
+
+      // Calculate smooth dynamic sine wave position across track
+      const time = performance.now() * 0.001;
+      obs.currentOffset = obs.baseOffset + Math.sin(time * obs.speed + obs.phase) * obs.amplitude;
+
+      const pt = this.trackCurve.getPointAt(obs.progress);
+      const { tangent, normal, side } = this.getTrackFrame(obs.progress);
+
+      const pos = pt
+        .clone()
+        .add(side.clone().multiplyScalar(obs.currentOffset))
+        .add(normal.clone().multiplyScalar(1.8));
+
+      obs.group.position.copy(pos);
+      obs.group.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), tangent);
+      obs.group.rotation.y += delta * 1.5;
+
+      // Player Collision with Moving Neon Obstacle
+      if (
+        Math.abs(playerNormProg - obs.progress) < 0.013 &&
+        Math.abs(this.playerLateralOffset - obs.currentOffset) < 4.2 &&
+        obs.lastHitTimer <= 0
+      ) {
+        obs.lastHitTimer = 1.0;
+        this.playerShield = Math.max(0, this.playerShield - 22);
+        this.playerSpeed *= 0.60;
+        this.playerDriftVel += this.playerLateralOffset > obs.currentOffset ? 28 : -28;
+
+        soundEngine.playScrapeSound();
+        this.callbacks.onNotification("💥 NEON OBSTACLE COLLISION! -22 SHIELD", "#ef4444");
+
+        this.camera.position.x += (Math.random() - 0.5) * 2.5;
+        this.camera.position.y += (Math.random() - 0.5) * 2.5;
+      }
+
+      // AI Racer Collisions
+      for (const ai of this.aiRacers) {
+        const aiNorm = ai.progress % 1.0;
+        if (
+          Math.abs(aiNorm - obs.progress) < 0.013 &&
+          Math.abs(ai.lateralOffset - obs.currentOffset) < 4.2
+        ) {
+          ai.speed *= 0.70;
+          ai.lateralOffset += ai.lateralOffset > obs.currentOffset ? 6 : -6;
+        }
+      }
+    }
+
+    // 4. Pulsing Laser Energy Barriers
+    for (const barrier of this.energyBarriers) {
+      if (barrier.lastHitTimer > 0) {
+        barrier.lastHitTimer -= delta;
+      }
+
+      barrier.timer += delta;
+      const cycleTime = barrier.timer % barrier.cycleDuration;
+      barrier.active = cycleTime < barrier.activeDuration;
+
+      // Animate material and warning lights
+      if (barrier.active) {
+        const pulse = 0.75 + Math.sin(performance.now() * 0.015) * 0.25;
+        barrier.laserMat.opacity = pulse;
+        barrier.laserMat.emissiveIntensity = 4.0;
+        barrier.laserWallMesh.visible = true;
+
+        for (const strobe of barrier.warningLights) {
+          (strobe.material as THREE.MeshStandardMaterial).emissiveIntensity = 3.5;
+        }
+      } else {
+        const timeUntilActive = barrier.cycleDuration - cycleTime;
+        if (timeUntilActive < 0.6) {
+          const warningFlash = Math.sin(performance.now() * 0.04) > 0;
+          barrier.laserMat.opacity = warningFlash ? 0.3 : 0.05;
+          barrier.laserWallMesh.visible = warningFlash;
+          for (const strobe of barrier.warningLights) {
+            (strobe.material as THREE.MeshStandardMaterial).emissiveIntensity = warningFlash ? 4.5 : 0.5;
+          }
+        } else {
+          barrier.laserMat.opacity = 0.0;
+          barrier.laserWallMesh.visible = false;
+          for (const strobe of barrier.warningLights) {
+            (strobe.material as THREE.MeshStandardMaterial).emissiveIntensity = 0.5;
+          }
+        }
+      }
+
+      // Player Collision with Active Energy Barrier
+      if (
+        barrier.active &&
+        Math.abs(playerNormProg - barrier.progress) < 0.014 &&
+        barrier.lastHitTimer <= 0
+      ) {
+        barrier.lastHitTimer = 1.2;
+        this.playerShield = Math.max(0, this.playerShield - 25);
+        this.playerSpeed *= 0.55;
+        this.empDisruptedTimer = 2.0;
+
+        soundEngine.playEmpSound();
+        this.callbacks.onNotification("⚡ LASER ENERGY BARRIER IMPACT! -25 SHIELD", "#ff007f");
+
+        this.camera.position.x += (Math.random() - 0.5) * 3.0;
+        this.camera.position.y += (Math.random() - 0.5) * 3.0;
+      }
+
+      // AI Racer Collisions
+      for (const ai of this.aiRacers) {
+        const aiNorm = ai.progress % 1.0;
+        if (barrier.active && Math.abs(aiNorm - barrier.progress) < 0.014) {
+          ai.speed *= 0.65;
         }
       }
     }
@@ -1787,7 +2082,21 @@ export class GameEngine {
       planRing.rotation.x = Math.PI / 2.5;
       planet.add(planRing);
 
-      this.scene.add(planet);
+            this.scene.add(planet);
+
+      // Starfield Background
+      const starGeo = new THREE.BufferGeometry();
+      const starCount = 5000;
+      const starPos = new Float32Array(starCount * 3);
+      for (let i = 0; i < starCount; i++) {
+        starPos[i*3] = (Math.random() - 0.5) * 4000;
+        starPos[i*3+1] = (Math.random() - 0.5) * 4000;
+        starPos[i*3+2] = (Math.random() - 0.5) * 4000;
+      }
+      starGeo.setAttribute("position", new THREE.BufferAttribute(starPos, 3));
+      const starMat = new THREE.PointsMaterial({ color: 0xffffff, size: 2.0, transparent: true, opacity: 0.8 });
+      const starField = new THREE.Points(starGeo, starMat);
+      this.scene.add(starField);
     } else {
       // Magma Canyon: Stratified rock cliffs + glowing lava lake with floating ember particles
       const lavaTex = TextureGenerator.getLavaTexture();
@@ -2489,6 +2798,20 @@ export class GameEngine {
     }
 
     this.updateWeather(delta);
+
+    if (this.emberParticleSystem && this.trackId === "magma_canyon") {
+      const posAttr = this.emberParticleSystem.geometry.attributes.position as THREE.BufferAttribute;
+      for (let i = 0; i < posAttr.count; i++) {
+        let py = posAttr.getY(i);
+        py += delta * 15.0; // float up
+        if (py > 500) {
+          py = -100;
+        }
+        posAttr.setY(i, py);
+      }
+      posAttr.needsUpdate = true;
+    }
+
     this.updateBoostFX(delta);
     this.updateDynamicCityLighting(delta);
 
@@ -2836,6 +3159,7 @@ export class GameEngine {
 
     // Look orientation
     const targetLook = pos.clone().add(tangent);
+    mesh.up.copy(normal);
     mesh.lookAt(targetLook);
 
     // Apply roll banking from steering
@@ -2850,11 +3174,12 @@ export class GameEngine {
     const { tangent, normal, side } = this.getTrackFrame(normProg);
 
     // Smooth camera lag behind player
-    const camOffset = tangent.clone().multiplyScalar(-22).add(new THREE.Vector3(0, 7, 0)).add(side.clone().multiplyScalar(this.playerLateralOffset * 0.3));
+    const camOffset = tangent.clone().multiplyScalar(-22).add(normal.clone().multiplyScalar(7)).add(side.clone().multiplyScalar(this.playerLateralOffset * 0.3));
     const targetCamPos = point.clone().add(camOffset);
 
     this.camera.position.lerp(targetCamPos, 0.15);
-    const lookTarget = point.clone().add(side.clone().multiplyScalar(this.playerLateralOffset * 0.8)).add(new THREE.Vector3(0, 2, 0));
+    const lookTarget = point.clone().add(side.clone().multiplyScalar(this.playerLateralOffset * 0.8)).add(normal.clone().multiplyScalar(2));
+    this.camera.up.lerp(normal, 0.15);
     this.camera.lookAt(lookTarget);
 
     // Dynamic FOV warp during boost
